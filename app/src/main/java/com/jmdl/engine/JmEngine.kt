@@ -75,6 +75,13 @@ object JmEngine {
             if (album.images.isEmpty() && album.photoMetas.isEmpty()) {
                 throw IllegalStateException("本子图片列表为空，可能 JM 接口已变更")
             }
+            // The API no longer fills album.images for single-chapter albums,
+            // so the chapter endpoint is the only reliable source of image URLs.
+            if (album.photoMetas.size == 1) {
+                val photoId = album.photoMetas.first().id
+                AppLogger.i("Album has a single chapter, downloading photoId=$photoId jmId=$jmId")
+                return downloadPhoto(photoId, workDir, onProgress)
+            }
             if (!workDir.exists()) {
                 workDir.mkdirs()
                 AppLogger.i("Created work directory: ${workDir.path}")
