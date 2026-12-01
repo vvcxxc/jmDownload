@@ -114,6 +114,8 @@ internal fun searchTaskStateFor(statuses: List<TaskStatus>): SearchTaskState =
 fun SearchScreen(
     vm: TaskViewModel,
     snackbar: (String) -> Unit,
+    searchRequest: String?,
+    onSearchRequestConsumed: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
@@ -163,9 +165,10 @@ fun SearchScreen(
         snackbar("已复制")
     }
 
-    fun performSearch(page: Int = 1) {
+    fun performSearch(page: Int = 1, forcedQuery: String? = null) {
         // The input is cleared after results arrive, so page 2+ must reuse the last query.
-        val query = if (page == 1) searchInput.trim() else lastQuery
+        val query = forcedQuery?.trim()?.takeIf { it.isNotEmpty() }
+            ?: if (page == 1) searchInput.trim() else lastQuery
         if (query.isBlank()) return
         if (searchMode == SearchMode.JM_ID && !query.all { it.isDigit() }) {
             searchError = "JM号必须为纯数字"
@@ -262,6 +265,18 @@ fun SearchScreen(
                 }
                 isSearching = false
             }
+        }
+    }
+
+    LaunchedEffect(searchRequest) {
+        val query = searchRequest?.trim().orEmpty()
+        if (query.isNotEmpty()) {
+            searchMode = SearchMode.KEYWORD
+            searchInput = query
+            selectionMode = false
+            selectedIds = emptySet()
+            performSearch(page = 1, forcedQuery = query)
+            onSearchRequestConsumed()
         }
     }
 
@@ -502,6 +517,13 @@ fun SearchScreen(
                         themeColor = themeColor,
                         onRequestAlbumSummary = { requestAlbumSummary(item) },
                         onCopyText = ::copySearchText,
+                        onSearchAuthor = { author ->
+                            searchMode = SearchMode.KEYWORD
+                            searchInput = author
+                            selectionMode = false
+                            selectedIds = emptySet()
+                            performSearch(page = 1, forcedQuery = author)
+                        },
                         onToggleSelect = {
                             selectedIds = if (item.id in selectedIds)
                                 selectedIds - item.id
@@ -577,6 +599,7 @@ private fun SearchResultRow(
     themeColor: Color,
     onRequestAlbumSummary: () -> Unit,
     onCopyText: (String) -> Unit,
+    onSearchAuthor: (String) -> Unit,
     onToggleSelect: () -> Unit,
     onEnterSelect: () -> Unit,
     onCancel: () -> Unit,
@@ -656,25 +679,12 @@ private fun SearchResultRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             item.authors.take(3).forEach { author ->
-                                Box(
-                                    modifier = Modifier
-                                        .background(
-                                            color = themeColor.copy(alpha = 0.1f),
-                                            shape = RoundedCornerShape(4.dp)
-                                        )
-                                        .pointerInput(author) {
-                                            detectTapGestures(onLongPress = { onCopyText(author) })
-                                        }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                ) {
-                                    Text(
-                                        text = author,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = themeColor,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
+                                AuthorTag(
+                                    author = author,
+                                    themeColor = themeColor,
+                                    onSearch = onSearchAuthor,
+                                    onCopy = onCopyText,
+                                )
                             }
                             if (item.authors.size > 3) {
                                 Text(

@@ -129,6 +129,11 @@ fun JmApp(vm: TaskViewModel) {
     var showInputRules by remember { mutableStateOf(false) }
     var currentFilter by remember { mutableStateOf(TaskFilter.ALL) }
     var currentTab by remember { mutableIntStateOf(0) }
+    var authorSearchRequest by remember { mutableStateOf<String?>(null) }
+    val openAuthorSearch: (String) -> Unit = { author ->
+        authorSearchRequest = author
+        currentTab = 1
+    }
     val listState = rememberLazyListState()
     val stickyUnreadIds = remember { mutableStateOf(setOf<String>()) }
     var expandedGroups by remember { mutableStateOf(setOf<String>()) }
@@ -442,6 +447,7 @@ fun JmApp(vm: TaskViewModel) {
                                         },
                                         onEnterSelect = {},
                                         onCopyText = copyText,
+                                        onSearchAuthor = openAuthorSearch,
                                         onRequestAuthors = { vm.ensureAuthors(t.id) },
                                         onRetry = { vm.retry(t.id) },
                                         onPause = { vm.pause(t.id) },
@@ -470,6 +476,7 @@ fun JmApp(vm: TaskViewModel) {
                                                 selected = selected + t.id
                                             },
                                             onCopyText = copyText,
+                                            onSearchAuthor = openAuthorSearch,
                                             onRequestAuthors = { vm.ensureAuthors(t.id) },
                                             onRetry = { vm.retry(t.id) },
                                             onPause = { vm.pause(t.id) },
@@ -500,6 +507,7 @@ fun JmApp(vm: TaskViewModel) {
                                                 selected = selected + t.id
                                             },
                                             onCopyText = copyText,
+                                            onSearchAuthor = openAuthorSearch,
                                             onRequestAuthors = { t -> vm.ensureAuthors(t.id) },
                                             onRetry = { t -> vm.retry(t.id) },
                                             onPause = { t -> vm.pause(t.id) },
@@ -578,7 +586,12 @@ fun JmApp(vm: TaskViewModel) {
                     .zIndex(if (currentTab == 1) 1f else 0f)
                     .alpha(if (currentTab == 1) 1f else 0f)
             ) {
-                SearchScreen(vm = vm, snackbar = { scope.launch { snackbar.showSnackbar(it) } })
+                SearchScreen(
+                    vm = vm,
+                    snackbar = { scope.launch { snackbar.showSnackbar(it) } },
+                    searchRequest = authorSearchRequest,
+                    onSearchRequestConsumed = { authorSearchRequest = null },
+                )
             }
         }
     }

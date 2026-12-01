@@ -67,6 +67,7 @@ internal fun TaskRow(
     onToggleSelect: () -> Unit,
     onEnterSelect: () -> Unit,
     onCopyText: (String) -> Unit,
+    onSearchAuthor: (String) -> Unit,
     onRequestAuthors: () -> Unit,
     onRetry: () -> Unit,
     onPause: () -> Unit,
@@ -163,25 +164,12 @@ internal fun TaskRow(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             t.authors.take(3).forEach { author ->
-                                Box(
-                                    modifier = Modifier
-                                        .background(
-                                            color = themeColor.copy(alpha = 0.1f),
-                                            shape = RoundedCornerShape(4.dp),
-                                        )
-                                        .pointerInput(author) {
-                                            detectTapGestures(onLongPress = { onCopyText(author) })
-                                        }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                                ) {
-                                    Text(
-                                        text = author,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = themeColor,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                AuthorTag(
+                                    author = author,
+                                    themeColor = themeColor,
+                                    onSearch = onSearchAuthor,
+                                    onCopy = onCopyText,
+                                )
                             }
                             if (t.authors.size > 3) {
                                 Text(

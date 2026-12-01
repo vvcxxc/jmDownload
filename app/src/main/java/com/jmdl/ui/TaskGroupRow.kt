@@ -89,6 +89,7 @@ internal fun TaskGroupRow(
     onToggleSelect: (Task) -> Unit,
     onEnterSelect: (Task) -> Unit,
     onCopyText: (String) -> Unit,
+    onSearchAuthor: (String) -> Unit,
     onRequestAuthors: (Task) -> Unit,
     onRetry: (Task) -> Unit,
     onPause: (Task) -> Unit,
@@ -199,13 +200,26 @@ internal fun TaskGroupRow(
                         )
                     }
                     if (group.authors.isNotEmpty()) {
-                        Text(
-                            text = group.authors.joinToString(" / "),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = themeColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            group.authors.take(3).forEach { author ->
+                                AuthorTag(
+                                    author = author,
+                                    themeColor = themeColor,
+                                    onSearch = onSearchAuthor,
+                                    onCopy = onCopyText,
+                                )
+                            }
+                            if (group.authors.size > 3) {
+                                Text(
+                                    text = "+${group.authors.size - 3}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
                     }
                     Text(
                         text = if (totalPages > 0) "$summary · $donePages/$totalPages 页" else summary,
@@ -260,6 +274,7 @@ internal fun TaskGroupRow(
                             onToggleSelect = { onToggleSelect(task) },
                             onEnterSelect = { onEnterSelect(task) },
                             onCopyText = onCopyText,
+                            onSearchAuthor = onSearchAuthor,
                             onRequestAuthors = { onRequestAuthors(task) },
                             onRetry = { onRetry(task) },
                             onPause = { onPause(task) },
