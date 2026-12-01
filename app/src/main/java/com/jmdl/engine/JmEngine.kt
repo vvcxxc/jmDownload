@@ -72,6 +72,9 @@ object JmEngine {
         return try {
             val c = client()
             val album = c.getAlbum(jmId)
+            if (album.images.isEmpty() && album.photoMetas.isEmpty()) {
+                throw IllegalStateException("本子图片列表为空，可能 JM 接口已变更")
+            }
             if (!workDir.exists()) {
                 workDir.mkdirs()
                 AppLogger.i("Created work directory: ${workDir.path}")
@@ -118,6 +121,9 @@ object JmEngine {
         return try {
             val c = client()
             val photo = c.getPhoto(photoId)
+            if (photo.images.isEmpty()) {
+                throw IllegalStateException("章节图片列表为空，可能 JM 接口已变更")
+            }
             if (!workDir.exists()) {
                 workDir.mkdirs()
                 AppLogger.i("Created chapter work directory: ${workDir.path}")

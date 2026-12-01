@@ -30,8 +30,8 @@ android {
         applicationId = "com.jmdl"
         minSdk = 26
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.1.3"
+        versionCode = 6
+        versionName = "1.1.4"
         // minSdk 26 has native multidex; the flag is unnecessary.
     }
 
@@ -104,7 +104,7 @@ dependencies {
 
     // JMComic engine (API client + Android Bitmap descrambler). Pulls core + api
     // + okhttp + gson + jsoup + commons-lang3 + slf4j transitively.
-    implementation("io.github.jukomu:jmcomic-android-support:1.1.7") {
+    implementation("io.github.jukomu:jmcomic-android-support:1.1.11") {
         // Desktop ImageIO/AWT WebP plugin — unusable & un-dexable on Android
         // (Android decodes WebP natively via Bitmap in AndroidImageProcessor).
         exclude(group = "org.sejda.imageio", module = "webp-imageio")
