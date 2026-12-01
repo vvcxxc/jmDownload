@@ -117,6 +117,7 @@ fun JmApp(vm: TaskViewModel) {
     var input by remember { mutableStateOf("") }
     var cropSourceUri by remember { mutableStateOf<Uri?>(null) }
     var pendingDelete by remember { mutableStateOf<Task?>(null) }
+    var pendingDeleteGroup by remember { mutableStateOf<TaskGroup?>(null) }
     var viewing by remember { mutableStateOf<Task?>(null) }
     var selectionMode by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(setOf<String>()) }
@@ -504,6 +505,7 @@ fun JmApp(vm: TaskViewModel) {
                                             onPause = { t -> vm.pause(t.id) },
                                             onResume = { t -> vm.resume(t.id) },
                                             onRemove = { t -> pendingDelete = t },
+                                            onRemoveGroup = { pendingDeleteGroup = group },
                                         )
                                     }
                                 }
@@ -595,6 +597,27 @@ fun JmApp(vm: TaskViewModel) {
             onWithFile = {
                 vm.removeWithFile(task)
                 pendingDelete = null
+            },
+        )
+    }
+
+    pendingDeleteGroup?.let { group ->
+        GroupDeleteDialog(
+            groupTitle = group.albumTitle,
+            chapterCount = group.tasks.size,
+            canDeleteFile = group.tasks.any { it.zipName != null },
+            onDismiss = { pendingDeleteGroup = null },
+            onTaskOnly = {
+                vm.removeTasks(group.tasks.map { it.id }.toSet(), deleteFiles = false)
+                expandedGroups = expandedGroups - group.albumId
+                pendingDeleteGroup = null
+                scope.launch { snackbar.showSnackbar("已删除合集「${group.albumTitle}」") }
+            },
+            onWithFile = {
+                vm.removeTasks(group.tasks.map { it.id }.toSet(), deleteFiles = true)
+                expandedGroups = expandedGroups - group.albumId
+                pendingDeleteGroup = null
+                scope.launch { snackbar.showSnackbar("正在删除合集「${group.albumTitle}」及文件") }
             },
         )
     }

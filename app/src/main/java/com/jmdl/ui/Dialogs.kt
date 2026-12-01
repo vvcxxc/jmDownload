@@ -195,6 +195,51 @@ internal fun BatchDeleteDialog(
     )
 }
 
+@Composable
+internal fun GroupDeleteDialog(
+    groupTitle: String,
+    chapterCount: Int,
+    canDeleteFile: Boolean,
+    onDismiss: () -> Unit,
+    onTaskOnly: () -> Unit,
+    onWithFile: () -> Unit,
+) {
+    CompactDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("删除整个合集") },
+        text = {
+            Column {
+                Text(
+                    "「$groupTitle」共 $chapterCount 个章节，将从任务列表移除。",
+                    maxLines = 3,
+                )
+                if (canDeleteFile) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "“只删任务”会保留已保存的 zip；\n“连文件一起删”会把该合集的 zip 一并删掉（不可恢复）。"
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            if (canDeleteFile) {
+                Row {
+                    TextButton(onClick = onTaskOnly) { Text("只删任务") }
+                    TextButton(
+                        onClick = onWithFile,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        ),
+                    ) { Text("连文件一起删") }
+                }
+            } else {
+                TextButton(onClick = onTaskOnly) { Text("删除") }
+            }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun SettingsDialog(

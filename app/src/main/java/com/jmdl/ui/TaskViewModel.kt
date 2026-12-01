@@ -368,7 +368,7 @@ class TaskViewModel(app: Application) : AndroidViewModel(app) {
 
     fun remove(taskId: String) {
         val task = repo.byId(taskId)
-        if (task?.status == TaskStatus.RUNNING) {
+        if (task?.status == TaskStatus.RUNNING || task?.status == TaskStatus.ZIPPING) {
             DownloadService.cancelTask(getApplication(), taskId)
         }
         repo.remove(taskId)
@@ -444,7 +444,7 @@ class TaskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun removeWithFile(task: Task) {
-        if (task.status == TaskStatus.RUNNING) {
+        if (task.status == TaskStatus.RUNNING || task.status == TaskStatus.ZIPPING) {
             DownloadService.cancelTask(getApplication(), task.id)
         }
         viewModelScope.launch(Dispatchers.IO) {
@@ -456,20 +456,19 @@ class TaskViewModel(app: Application) : AndroidViewModel(app) {
     fun removeTasks(ids: Set<String>, deleteFiles: Boolean) {
         val targets = repo.tasks.value.filter { it.id in ids }
         targets.forEach { task ->
-            if (task.status == TaskStatus.RUNNING) {
+            if (task.status == TaskStatus.RUNNING || task.status == TaskStatus.ZIPPING) {
                 DownloadService.cancelTask(getApplication(), task.id)
             }
         }
-        
-        if (!deleteFiles) {
-            ids.forEach { repo.remove(it) }
-            return
-        }
-        
+
+        // Remove rows immediately so deleting a whole collection feels instant,
+        // then delete files in the background when requested.
+        ids.forEach { repo.remove(it) }
+        if (!deleteFiles) return
+
         viewModelScope.launch(Dispatchers.IO) {
             for (t in targets) {
                 Storage.deleteFile(getApplication(), t)
-                repo.remove(t.id)
             }
         }
     }

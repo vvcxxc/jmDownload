@@ -16,7 +16,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.Card
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -90,6 +94,7 @@ internal fun TaskGroupRow(
     onPause: (Task) -> Unit,
     onResume: (Task) -> Unit,
     onRemove: (Task) -> Unit,
+    onRemoveGroup: () -> Unit,
 ) {
     val themeColor = LocalThemeColor.current
     val context = LocalContext.current
@@ -208,7 +213,18 @@ internal fun TaskGroupRow(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                Spacer(Modifier.width(8.dp))
+                Spacer(Modifier.width(4.dp))
+                IconButton(
+                    onClick = onRemoveGroup,
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        Icons.Default.Delete,
+                        contentDescription = "删除整个合集",
+                        tint = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
                 TextButton(onClick = onToggle) {
                     Text(if (expanded) "收起" else "展开", color = themeColor)
                 }

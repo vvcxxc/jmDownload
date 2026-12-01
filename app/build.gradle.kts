@@ -30,8 +30,8 @@ android {
         applicationId = "com.jmdl"
         minSdk = 26
         targetSdk = 35
-        versionCode = 7
-        versionName = "1.1.5"
+        versionCode = 8
+        versionName = "1.1.6"
         // minSdk 26 has native multidex; the flag is unnecessary.
     }
 
