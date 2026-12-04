@@ -3,10 +3,12 @@ package com.jmdl.engine
 import com.jmdl.util.AppLogger
 import io.github.jukomu.jmcomic.api.enums.ClientType
 import io.github.jukomu.jmcomic.api.model.JmAlbumMeta
+import io.github.jukomu.jmcomic.api.model.JmPhoto
 import io.github.jukomu.jmcomic.api.model.JmSearchPage
 import io.github.jukomu.jmcomic.api.model.SearchQuery
 import io.github.jukomu.jmcomic.core.JmComic
 import io.github.jukomu.jmcomic.core.client.impl.JmApiClient
+import io.github.jukomu.jmcomic.core.client.impl.JmHtmlClient
 import io.github.jukomu.jmcomic.core.config.JmConfiguration
 import java.io.File
 
@@ -14,6 +16,9 @@ object JmEngine {
 
     @Volatile
     private var clientRef: JmApiClient? = null
+
+    @Volatile
+    private var htmlClientRef: JmHtmlClient? = null
 
     private fun client(): JmApiClient =
         clientRef ?: synchronized(this) {
@@ -24,6 +29,34 @@ object JmEngine {
                     .build()
             ).also { clientRef = it }
         }
+
+    /**
+     * Some chapters are missing images in the API response while the HTML
+     * reader still has them. Keep a lazily-created HTML client as a fallback.
+     */
+    private fun htmlClient(): JmHtmlClient =
+        htmlClientRef ?: synchronized(this) {
+            htmlClientRef ?: JmComic.newHtmlClient(
+                JmConfiguration.Builder()
+                    .clientType(ClientType.HTML)
+                    .retryTimes(3)
+                    .domainProbeTimeoutMs(5_000)
+                    .build()
+            ).also { htmlClientRef = it }
+        }
+
+    private fun getPhotoWithFallback(photoId: String): JmPhoto {
+        val apiPhoto = client().getPhoto(photoId)
+        if (apiPhoto.images.isNotEmpty()) return apiPhoto
+
+        AppLogger.w("API photo has no images, trying HTML fallback: photoId=$photoId")
+        val htmlPhoto = htmlClient().getPhoto(photoId)
+        if (htmlPhoto.images.isEmpty()) {
+            throw IllegalStateException("章节图片列表为空（API/HTML 均无图片）")
+        }
+        AppLogger.i("HTML fallback got ${htmlPhoto.images.size} images for photoId=$photoId")
+        return htmlPhoto
+    }
 
     data class Outcome(val total: Int, val success: Int, val failed: Int)
 
@@ -127,9 +160,9 @@ object JmEngine {
     ): Outcome {
         return try {
             val c = client()
-            val photo = c.getPhoto(photoId)
+            val photo = getPhotoWithFallback(photoId)
             if (photo.images.isEmpty()) {
-                throw IllegalStateException("章节图片列表为空，可能 JM 接口已变更")
+                throw IllegalStateException("章节图片列表为空（API/HTML 均无图片）")
             }
             if (!workDir.exists()) {
                 workDir.mkdirs()
@@ -212,7 +245,7 @@ object JmEngine {
 
         val photoMetas = album.photoMetas
         if (photoMetas.size == 1) {
-            return runCatching { client().getPhoto(photoMetas.first().id).images.size }.getOrDefault(0)
+            return runCatching { getPhotoWithFallback(photoMetas.first().id).images.size }.getOrDefault(0)
         }
         if (photoMetas.isNotEmpty()) {
             return runCatching { client().getComicRead(jmId).pageCount }.getOrDefault(0)
@@ -236,7 +269,7 @@ object JmEngine {
             album.pageCount > 0 -> album.pageCount
             album.images.isNotEmpty() -> album.images.size
             chapterCount == 1 -> runCatching {
-                client().getPhoto(album.photoMetas.first().id).images.size
+                getPhotoWithFallback(album.photoMetas.first().id).images.size
             }.getOrDefault(0)
             else -> 0
         }
