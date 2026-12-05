@@ -89,6 +89,33 @@ object JmEngine {
         throw lastError ?: IllegalStateException("$label failed")
     }
 
+    private val coverHosts = listOf(
+        "cdn-msp2.comic18j-fufi.com",
+        "cdn-msp.comic18j-fufi.com",
+        "cdn-msp3.jmapiproxy2.cc",
+        "cdn-msp2.jmapiproxy2.cc",
+        "cdn-msp.jmapinodeudzn.net",
+        "www.cdnutc.cc",
+        "www.cdngwc.net",
+    )
+
+    /**
+     * Search results often have an empty image field, and the API cover host
+     * can be unreachable on some mobile networks. Return several mirrors so
+     * the UI can retry the next one when Coil reports an error.
+     */
+    fun getAlbumCoverCandidates(jmId: String, size: String = "_3x4"): List<String> {
+        val urls = mutableListOf<String>()
+        runCatching { client().getAlbumCoverUrl(jmId, size) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?.let { urls.add(it) }
+        coverHosts.forEach { host ->
+            urls.add("https://$host/media/albums/$jmId$size.jpg")
+        }
+        return urls.distinct()
+    }
+
     private fun getPhotoWithFallback(photoId: String): JmPhoto {
         val apiPhoto = try {
             retryTransient("getPhoto API $photoId") { client().getPhoto(photoId) }

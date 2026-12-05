@@ -35,7 +35,7 @@
 - **Background downloads**: foreground service + progress notification; downloads continue while the app is in the background; transient 421/5xx/timeout errors are retried automatically.
 - **ZIP packaging**: each album/chapter is saved as a ZIP file to a folder you choose; if the API returns no chapter images, the app falls back to the HTML reader line.
 - **Multi-chapter albums**: choose exactly which chapters to download; group chapters in the task list with expand/collapse and an internal scroll area.
-- **Search**: search by title/author or JM ID, with cover thumbnails, multi-select and batch download; long-press an author tag to search that author; queued/downloading results show a Cancel button to withdraw unfinished chapters.
+- **Search**: search by title/author or JM ID, with cover thumbnails, multi-select and batch download; long-press an author tag to search that author; cover thumbnails use multiple CDN mirrors with automatic fallback; queued/downloading results show a Cancel button to withdraw unfinished chapters.
 - **Task management**: All / Unread / Downloaded / Downloading / Failed tabs, retry, pause/resume, delete an entire multi-chapter collection, batch delete and move.
 - **Offline reader**: paged and webtoon modes, thumbnails, page slider, jump-to-page, long-press to save an image, resume reading position.
 - **Local import**: import existing ZIP files from device storage.
