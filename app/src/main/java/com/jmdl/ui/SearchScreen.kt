@@ -612,6 +612,15 @@ private fun SearchResultRow(
     val joined = hasDone && !hasActive
     val busy = isAdding
     var showPreview by remember(item.id) { mutableStateOf(false) }
+    val coverUrls = remember(item.id, item.image) {
+        val generated = runCatching {
+            JmEngine.getAlbumCoverCandidates(item.id, "_3x4")
+        }.getOrDefault(emptyList())
+        (listOfNotNull(item.image?.takeIf { it.isNotBlank() }) + generated).distinct()
+    }
+    var coverIndex by remember(item.id, item.image) { mutableIntStateOf(0) }
+    var coverFailed by remember(item.id, item.image) { mutableStateOf(false) }
+    val coverUrl = if (coverFailed) null else coverUrls.getOrNull(coverIndex)
 
     LaunchedEffect(item.id, pageCount, chapterCount) {
         if (pageCount <= 0 && chapterCount <= 1) onRequestAlbumSummary()
@@ -640,19 +649,40 @@ private fun SearchResultRow(
                     Spacer(Modifier.width(4.dp))
                 }
 
-                if (!item.image.isNullOrBlank()) {
+                if (!coverUrl.isNullOrBlank()) {
                     AsyncImage(
                         model = ImageRequest.Builder(context)
-                            .data(item.image)
+                            .data(coverUrl)
                             .crossfade(true)
                             .build(),
                         contentDescription = "封面",
+                        onError = {
+                            if (coverIndex < coverUrls.lastIndex) {
+                                AppLogger.w(
+                                    "Search cover failed id=${item.id} url=$coverUrl, trying mirror ${coverIndex + 2}/${coverUrls.size}"
+                                )
+                                coverIndex++
+                            } else {
+                                AppLogger.w("Search cover failed id=${item.id}, all mirrors exhausted")
+                                coverFailed = true
+                            }
+                        },
                         modifier = Modifier
                             .size(width = 64.dp, height = 88.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { showPreview = true },
                         contentScale = ContentScale.Crop,
                     )
+                    Spacer(Modifier.width(10.dp))
+                } else {
+                    Box(
+                        modifier = Modifier
+                            .size(width = 64.dp, height = 88.dp)
+                            .background(themeColor.copy(alpha = 0.1f), RoundedCornerShape(8.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("JM", style = MaterialTheme.typography.labelSmall, color = themeColor)
+                    }
                     Spacer(Modifier.width(10.dp))
                 }
 
@@ -786,7 +816,7 @@ private fun SearchResultRow(
         }
     }
 
-    if (showPreview && !item.image.isNullOrBlank()) {
+    if (showPreview && !coverUrl.isNullOrBlank()) {
         Dialog(
             onDismissRequest = { showPreview = false },
             properties = DialogProperties(usePlatformDefaultWidth = false),
@@ -800,7 +830,7 @@ private fun SearchResultRow(
             ) {
                 AsyncImage(
                     model = ImageRequest.Builder(context)
-                        .data(item.image)
+                        .data(coverUrl)
                         .crossfade(true)
                         .build(),
                     contentDescription = null,

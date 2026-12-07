@@ -1,19 +1,27 @@
 package com.jmdl.engine
 
 import com.jmdl.util.AppLogger
+import io.github.jukomu.jmcomic.api.download.DownloadResult
 import io.github.jukomu.jmcomic.api.enums.ClientType
 import io.github.jukomu.jmcomic.api.model.JmAlbumMeta
+import io.github.jukomu.jmcomic.api.model.JmPhoto
 import io.github.jukomu.jmcomic.api.model.JmSearchPage
 import io.github.jukomu.jmcomic.api.model.SearchQuery
 import io.github.jukomu.jmcomic.core.JmComic
 import io.github.jukomu.jmcomic.core.client.impl.JmApiClient
+import io.github.jukomu.jmcomic.core.client.impl.JmHtmlClient
 import io.github.jukomu.jmcomic.core.config.JmConfiguration
 import java.io.File
 
 object JmEngine {
 
+    private const val TRANSIENT_ATTEMPTS = 3
+
     @Volatile
     private var clientRef: JmApiClient? = null
+
+    @Volatile
+    private var htmlClientRef: JmHtmlClient? = null
 
     private fun client(): JmApiClient =
         clientRef ?: synchronized(this) {
@@ -24,6 +32,107 @@ object JmEngine {
                     .build()
             ).also { clientRef = it }
         }
+
+    /**
+     * Some chapters are missing images in the API response while the HTML
+     * reader still has them. Keep a lazily-created HTML client as a fallback.
+     */
+    private fun htmlClient(): JmHtmlClient =
+        htmlClientRef ?: synchronized(this) {
+            htmlClientRef ?: JmComic.newHtmlClient(
+                JmConfiguration.Builder()
+                    .clientType(ClientType.HTML)
+                    .retryTimes(3)
+                    .domainProbeTimeoutMs(5_000)
+                    .build()
+            ).also { htmlClientRef = it }
+        }
+
+    private fun Throwable.isTransientNetworkError(): Boolean {
+        val messages = generateSequence(this) { it.cause }
+            .mapNotNull { it.message }
+            .joinToString(" ")
+        return listOf(
+            "421", "misdirected request", "429", "500", "502", "503", "504",
+            "timeout", "timed out", "ssl", "connection reset", "failed to connect",
+            "unexpected end of stream", "connection closed",
+        ).any { messages.contains(it, ignoreCase = true) }
+    }
+
+    /**
+     * Cloudflare occasionally returns 421/5xx or drops a connection. Retry a
+     * small number of times with a short backoff; image downloads are resumed
+     * by the library, so already completed files are skipped.
+     */
+    private fun <T> retryTransient(
+        label: String,
+        isRetryableResult: (T) -> Boolean = { false },
+        block: () -> T,
+    ): T {
+        var lastError: Exception? = null
+        for (attempt in 1..TRANSIENT_ATTEMPTS) {
+            try {
+                val result = block()
+                if (attempt < TRANSIENT_ATTEMPTS && isRetryableResult(result)) {
+                    AppLogger.w("$label transient result, retry ${attempt + 1}/$TRANSIENT_ATTEMPTS")
+                    Thread.sleep(650L * attempt)
+                    continue
+                }
+                return result
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt == TRANSIENT_ATTEMPTS || !e.isTransientNetworkError()) throw e
+                AppLogger.w("$label transient error, retry ${attempt + 1}/$TRANSIENT_ATTEMPTS: ${e.message}")
+                Thread.sleep(650L * attempt)
+            }
+        }
+        throw lastError ?: IllegalStateException("$label failed")
+    }
+
+    private val coverHosts = listOf(
+        "cdn-msp2.comic18j-fufi.com",
+        "cdn-msp.comic18j-fufi.com",
+        "cdn-msp3.jmapiproxy2.cc",
+        "cdn-msp2.jmapiproxy2.cc",
+        "cdn-msp.jmapinodeudzn.net",
+        "www.cdnutc.cc",
+        "www.cdngwc.net",
+    )
+
+    /**
+     * Search results often have an empty image field, and the API cover host
+     * can be unreachable on some mobile networks. Return several mirrors so
+     * the UI can retry the next one when Coil reports an error.
+     */
+    fun getAlbumCoverCandidates(jmId: String, size: String = "_3x4"): List<String> {
+        val urls = mutableListOf<String>()
+        runCatching { client().getAlbumCoverUrl(jmId, size) }
+            .getOrNull()
+            ?.takeIf { it.isNotBlank() }
+            ?.let { urls.add(it) }
+        coverHosts.forEach { host ->
+            urls.add("https://$host/media/albums/$jmId$size.jpg")
+        }
+        return urls.distinct()
+    }
+
+    private fun getPhotoWithFallback(photoId: String): JmPhoto {
+        val apiPhoto = try {
+            retryTransient("getPhoto API $photoId") { client().getPhoto(photoId) }
+        } catch (e: Exception) {
+            AppLogger.w("API photo request failed, trying HTML fallback: photoId=$photoId", e)
+            null
+        }
+        if (apiPhoto != null && apiPhoto.images.isNotEmpty()) return apiPhoto
+
+        AppLogger.w("API photo has no images, trying HTML fallback: photoId=$photoId")
+        val htmlPhoto = retryTransient("getPhoto HTML $photoId") { htmlClient().getPhoto(photoId) }
+        if (htmlPhoto.images.isEmpty()) {
+            throw IllegalStateException("章节图片列表为空（API/HTML 均无图片）")
+        }
+        AppLogger.i("HTML fallback got ${htmlPhoto.images.size} images for photoId=$photoId")
+        return htmlPhoto
+    }
 
     data class Outcome(val total: Int, val success: Int, val failed: Int)
 
@@ -39,7 +148,7 @@ object JmEngine {
 
     fun getAlbumInfo(jmId: String): AlbumInfo {
         return try {
-            val album = client().getAlbum(jmId)
+            val album = retryTransient("getAlbum $jmId") { client().getAlbum(jmId) }
             val title = album.title
             val safeTitle = if (title.isNullOrBlank()) {
                 AppLogger.w("Album title is blank for jmId=$jmId")
@@ -71,7 +180,7 @@ object JmEngine {
     fun download(jmId: String, workDir: File, onProgress: (done: Int, total: Int) -> Unit): Outcome {
         return try {
             val c = client()
-            val album = c.getAlbum(jmId)
+            val album = retryTransient("getAlbum $jmId") { c.getAlbum(jmId) }
             if (album.images.isEmpty() && album.photoMetas.isEmpty()) {
                 throw IllegalStateException("本子图片列表为空，可能 JM 接口已变更")
             }
@@ -88,24 +197,31 @@ object JmEngine {
             }
 
             var stableTotal = 0
-            val result = c.download(album)
-                .withPath(workDir.toPath())
-                .withProgress { p ->
-                    val reportedTotal = p.totalImages()
-                    val reportedDone = p.completedImages()
-                    
-                    if (reportedTotal > 0) {
-                        stableTotal = if (stableTotal == 0 || reportedTotal < stableTotal) {
-                            reportedTotal
-                        } else {
-                            stableTotal
+            val result = retryTransient<DownloadResult>(
+                label = "downloadAlbum $jmId",
+                isRetryableResult = { r ->
+                    r.failedTasks.values.any { it.isTransientNetworkError() }
+                },
+            ) {
+                c.download(album)
+                    .withPath(workDir.toPath())
+                    .withProgress { p ->
+                        val reportedTotal = p.totalImages()
+                        val reportedDone = p.completedImages()
+
+                        if (reportedTotal > 0) {
+                            stableTotal = if (stableTotal == 0 || reportedTotal < stableTotal) {
+                                reportedTotal
+                            } else {
+                                stableTotal
+                            }
                         }
+
+                        val (safeDone, safeTotal) = calculateSafeProgress(reportedDone, reportedTotal, stableTotal)
+                        onProgress(safeDone, safeTotal)
                     }
-                    
-                    val (safeDone, safeTotal) = calculateSafeProgress(reportedDone, reportedTotal, stableTotal)
-                    onProgress(safeDone, safeTotal)
-                }
-                .execute()
+                    .execute()
+            }
 
             val success = result.successfulFiles.size
             val failed = result.failedTasks.size
@@ -127,9 +243,9 @@ object JmEngine {
     ): Outcome {
         return try {
             val c = client()
-            val photo = c.getPhoto(photoId)
+            val photo = getPhotoWithFallback(photoId)
             if (photo.images.isEmpty()) {
-                throw IllegalStateException("章节图片列表为空，可能 JM 接口已变更")
+                throw IllegalStateException("章节图片列表为空（API/HTML 均无图片）")
             }
             if (!workDir.exists()) {
                 workDir.mkdirs()
@@ -137,22 +253,29 @@ object JmEngine {
             }
 
             var stableTotal = 0
-            val result = c.download(photo)
-                .withPath(workDir.toPath())
-                .withProgress { p ->
-                    val reportedTotal = p.totalImages()
-                    val reportedDone = p.completedImages()
-                    if (reportedTotal > 0) {
-                        stableTotal = if (stableTotal == 0 || reportedTotal < stableTotal) {
-                            reportedTotal
-                        } else {
-                            stableTotal
+            val result = retryTransient<DownloadResult>(
+                label = "downloadPhoto $photoId",
+                isRetryableResult = { r ->
+                    r.failedTasks.values.any { it.isTransientNetworkError() }
+                },
+            ) {
+                c.download(photo)
+                    .withPath(workDir.toPath())
+                    .withProgress { p ->
+                        val reportedTotal = p.totalImages()
+                        val reportedDone = p.completedImages()
+                        if (reportedTotal > 0) {
+                            stableTotal = if (stableTotal == 0 || reportedTotal < stableTotal) {
+                                reportedTotal
+                            } else {
+                                stableTotal
+                            }
                         }
+                        val (safeDone, safeTotal) = calculateSafeProgress(reportedDone, reportedTotal, stableTotal)
+                        onProgress(safeDone, safeTotal)
                     }
-                    val (safeDone, safeTotal) = calculateSafeProgress(reportedDone, reportedTotal, stableTotal)
-                    onProgress(safeDone, safeTotal)
-                }
-                .execute()
+                    .execute()
+            }
 
             val success = result.successfulFiles.size
             val failed = result.failedTasks.size
@@ -212,7 +335,7 @@ object JmEngine {
 
         val photoMetas = album.photoMetas
         if (photoMetas.size == 1) {
-            return runCatching { client().getPhoto(photoMetas.first().id).images.size }.getOrDefault(0)
+            return runCatching { getPhotoWithFallback(photoMetas.first().id).images.size }.getOrDefault(0)
         }
         if (photoMetas.isNotEmpty()) {
             return runCatching { client().getComicRead(jmId).pageCount }.getOrDefault(0)
@@ -236,7 +359,7 @@ object JmEngine {
             album.pageCount > 0 -> album.pageCount
             album.images.isNotEmpty() -> album.images.size
             chapterCount == 1 -> runCatching {
-                client().getPhoto(album.photoMetas.first().id).images.size
+                getPhotoWithFallback(album.photoMetas.first().id).images.size
             }.getOrDefault(0)
             else -> 0
         }
