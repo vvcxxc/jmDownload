@@ -1,0 +1,4 @@
+{
+    "AICoder.ChatModelInterface": "glm-5",
+    "AICoder.CompletionModelInterface": "codeshell"
+}

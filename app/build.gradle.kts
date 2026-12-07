@@ -104,7 +104,7 @@ dependencies {
 
     // JMComic engine (API client + Android Bitmap descrambler). Pulls core + api
     // + okhttp + gson + jsoup + commons-lang3 + slf4j transitively.
-    implementation("io.github.jukomu:jmcomic-android-support:1.1.11") {
+    implementation("io.github.jukomu:jmcomic-android-support:v1.1.13") {
         // Desktop ImageIO/AWT WebP plugin — unusable & un-dexable on Android
         // (Android decodes WebP natively via Bitmap in AndroidImageProcessor).
         exclude(group = "org.sejda.imageio", module = "webp-imageio")
