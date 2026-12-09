@@ -5,6 +5,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -164,7 +166,7 @@ fun JmApp(vm: TaskViewModel) {
         val all = groups.count { group -> group.tasks.any { it.status == TaskStatus.DONE || it.status == TaskStatus.FAILED } }
         val unread = groups.count { group -> group.tasks.any { it.status == TaskStatus.DONE && it.currentPage == null } }
         val done = groups.count { group -> group.tasks.any { it.status == TaskStatus.DONE } }
-        val running = groups.count { group -> group.tasks.any { it.status in setOf(TaskStatus.RUNNING, TaskStatus.ZIPPING, TaskStatus.QUEUED, TaskStatus.PAUSED) } }
+        val running = groups.count { group -> group.tasks.any { it.status in setOf(TaskStatus.PREPARING, TaskStatus.RUNNING, TaskStatus.ZIPPING, TaskStatus.QUEUED, TaskStatus.PAUSED) } }
         val failed = groups.count { group -> group.tasks.any { it.status == TaskStatus.FAILED || (it.status == TaskStatus.DONE && it.failed > 0) } }
         mapOf(TaskFilter.ALL to all, TaskFilter.UNREAD to unread, TaskFilter.DONE to done, TaskFilter.RUNNING to running, TaskFilter.FAILED to failed)
     }
@@ -173,7 +175,7 @@ fun JmApp(vm: TaskViewModel) {
         TaskFilter.ALL -> task.status == TaskStatus.DONE || task.status == TaskStatus.FAILED
         TaskFilter.UNREAD -> task.id in stickyUnreadIds.value
         TaskFilter.DONE -> task.status == TaskStatus.DONE
-        TaskFilter.RUNNING -> task.status == TaskStatus.RUNNING || task.status == TaskStatus.ZIPPING || task.status == TaskStatus.QUEUED || task.status == TaskStatus.PAUSED
+        TaskFilter.RUNNING -> task.status == TaskStatus.PREPARING || task.status == TaskStatus.RUNNING || task.status == TaskStatus.ZIPPING || task.status == TaskStatus.QUEUED || task.status == TaskStatus.PAUSED
         TaskFilter.FAILED -> task.status == TaskStatus.FAILED || (task.status == TaskStatus.DONE && task.failed > 0)
     }
 
@@ -202,6 +204,12 @@ fun JmApp(vm: TaskViewModel) {
             vm.setSaveUri(uri)
         }
     }
+
+    val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    val batteryOptimized = pm?.isIgnoringBatteryOptimizations(context.packageName) != true
+    val batterySettingsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { }
 
     val moveLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -640,6 +648,7 @@ fun JmApp(vm: TaskViewModel) {
             saveUri = saveUri,
             themeColor = themeColor,
             maxConcurrent = maxConcurrent,
+            batteryOptimized = batteryOptimized,
             onPick = {
                 showSettings = false
                 folderPicker.launch(null)
@@ -657,6 +666,14 @@ fun JmApp(vm: TaskViewModel) {
             onThemeColor = { showThemeColor = true },
             onShowRules = { showInputRules = true },
             onMaxConcurrent = { vm.setMaxConcurrent(it) },
+            onBatterySettings = {
+                runCatching {
+                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    batterySettingsLauncher.launch(intent)
+                }.onFailure {
+                    scope.launch { snackbar.showSnackbar("无法打开电池优化设置，请到系统设置中手动添加白名单") }
+                }
+            },
             onDismiss = { showSettings = false },
         )
     }

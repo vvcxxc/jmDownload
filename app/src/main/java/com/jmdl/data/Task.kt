@@ -1,6 +1,6 @@
 package com.jmdl.data
 
-enum class TaskStatus { QUEUED, RUNNING, ZIPPING, DONE, FAILED, PAUSED }
+enum class TaskStatus { PREPARING, QUEUED, RUNNING, ZIPPING, DONE, FAILED, PAUSED }
 
 data class Task(
     val id: String,               // unique task id (uuid)

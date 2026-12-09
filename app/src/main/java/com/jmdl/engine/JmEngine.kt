@@ -15,7 +15,10 @@ import java.io.File
 
 object JmEngine {
 
-    private const val TRANSIENT_ATTEMPTS = 3
+    private const val TRANSIENT_ATTEMPTS = 5
+    // Cloudflare 421 is usually a bad CDN edge. Back off longer so the library's
+    // domain manager has time to rotate to a healthy host.
+    private val TRANSIENT_BACKOFF_MS = listOf(1_000L, 2_000L, 4_000L, 8_000L, 10_000L)
 
     @Volatile
     private var clientRef: JmApiClient? = null
@@ -48,6 +51,21 @@ object JmEngine {
             ).also { htmlClientRef = it }
         }
 
+    /**
+     * Drop both cached clients so the next call re-runs domain probing. This is
+     * the only way to escape a run of 421s pinned to a bad CDN edge after the
+     * domain manager has already exhausted its rotation.
+     */
+    private fun resetClients(reason: String) {
+        synchronized(this) {
+            AppLogger.w("Resetting JM clients: $reason")
+            runCatching { clientRef?.close() }
+            runCatching { htmlClientRef?.close() }
+            clientRef = null
+            htmlClientRef = null
+        }
+    }
+
     private fun Throwable.isTransientNetworkError(): Boolean {
         val messages = generateSequence(this) { it.cause }
             .mapNotNull { it.message }
@@ -70,23 +88,50 @@ object JmEngine {
         block: () -> T,
     ): T {
         var lastError: Exception? = null
+        var transientCount = 0
         for (attempt in 1..TRANSIENT_ATTEMPTS) {
+            AppLogger.i("$label attempt $attempt/$TRANSIENT_ATTEMPTS")
             try {
                 val result = block()
                 if (attempt < TRANSIENT_ATTEMPTS && isRetryableResult(result)) {
-                    AppLogger.w("$label transient result, retry ${attempt + 1}/$TRANSIENT_ATTEMPTS")
-                    Thread.sleep(650L * attempt)
+                    transientCount++
+                    val delayMs = TRANSIENT_BACKOFF_MS[attempt - 1]
+                    AppLogger.w("$label transient result (failed images), retry ${attempt + 1}/$TRANSIENT_ATTEMPTS in ${delayMs}ms")
+                    Thread.sleep(delayMs)
                     continue
                 }
+                if (attempt > 1) AppLogger.i("$label succeeded on attempt $attempt")
                 return result
             } catch (e: Exception) {
                 lastError = e
-                if (attempt == TRANSIENT_ATTEMPTS || !e.isTransientNetworkError()) throw e
-                AppLogger.w("$label transient error, retry ${attempt + 1}/$TRANSIENT_ATTEMPTS: ${e.message}")
-                Thread.sleep(650L * attempt)
+                val transient = e.isTransientNetworkError()
+                var rootCause: Throwable = e
+                while (rootCause.cause != null && rootCause.cause !== rootCause) {
+                    rootCause = rootCause.cause!!
+                }
+                AppLogger.e(
+                    "$label attempt $attempt failed: transient=$transient " +
+                        "type=${e.javaClass.simpleName} root=${rootCause.javaClass.simpleName} " +
+                        "message=${rootCause.message?.take(200)}"
+                )
+                if (!transient) throw e
+                transientCount++
+                if (attempt == TRANSIENT_ATTEMPTS) break
+                // The library rotates domains internally. Rebuilding the client
+                // too early throws away useful failure counts, so do it only
+                // after several consecutive transient failures.
+                if (attempt == 3) resetClients("$label repeated transient errors")
+                val delayMs = TRANSIENT_BACKOFF_MS[attempt - 1]
+                AppLogger.w("$label transient error, retry ${attempt + 1}/$TRANSIENT_ATTEMPTS in ${delayMs}ms")
+                Thread.sleep(delayMs)
             }
         }
-        throw lastError ?: IllegalStateException("$label failed")
+        val e = lastError ?: IllegalStateException("$label failed")
+        if (e.isTransientNetworkError()) {
+            resetClients("$label transient errors exhausted (${transientCount} failures)")
+        }
+        AppLogger.e("$label exhausted $TRANSIENT_ATTEMPTS attempts, throwing ${e.javaClass.simpleName}: ${e.message?.take(200)}")
+        throw e
     }
 
     private val coverHosts = listOf(
@@ -247,6 +292,7 @@ object JmEngine {
             if (photo.images.isEmpty()) {
                 throw IllegalStateException("章节图片列表为空（API/HTML 均无图片）")
             }
+            AppLogger.i("downloadPhoto $photoId: ${photo.images.size} images, first=${photo.images.firstOrNull()?.toString()?.take(120)}")
             if (!workDir.exists()) {
                 workDir.mkdirs()
                 AppLogger.i("Created chapter work directory: ${workDir.path}")

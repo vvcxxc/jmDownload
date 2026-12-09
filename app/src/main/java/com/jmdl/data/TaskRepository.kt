@@ -37,11 +37,19 @@ class TaskRepository private constructor(private val file: File) {
             }
 
             _tasks.value = list.map {
-                if (it.status == TaskStatus.RUNNING || it.status == TaskStatus.ZIPPING) {
-                    AppLogger.w("Task ${it.id} was in stale ${it.status} state, marking failed")
-                    it.copy(status = TaskStatus.FAILED, message = "上次下载中断，已标记失败", finishedAt = System.currentTimeMillis())
-                } else {
-                    it
+                when (it.status) {
+                    TaskStatus.RUNNING, TaskStatus.ZIPPING -> {
+                        AppLogger.w("Task ${it.id} was in stale ${it.status} state, marking failed")
+                        it.copy(status = TaskStatus.FAILED, message = "上次下载中断，已标记失败", finishedAt = System.currentTimeMillis())
+                    }
+                    // A PREPARING task is only a placeholder created before metadata was
+                    // fetched. If the app died mid-add, no real download has started, so
+                    // simply let it enter the queue normally on restart.
+                    TaskStatus.PREPARING -> {
+                        AppLogger.w("Task ${it.id} was in stale PREPARING state, requeueing")
+                        it.copy(status = TaskStatus.QUEUED, title = it.title ?: "JM${it.jmId}")
+                    }
+                    else -> it
                 }
             }
 
@@ -226,7 +234,9 @@ class TaskRepository private constructor(private val file: File) {
 
     fun pauseAll() = synchronized(lock) {
         _tasks.value = _tasks.value.map {
-            if (it.status == TaskStatus.QUEUED || it.status == TaskStatus.RUNNING || it.status == TaskStatus.ZIPPING)
+            if (it.status == TaskStatus.PREPARING || it.status == TaskStatus.QUEUED ||
+                it.status == TaskStatus.RUNNING || it.status == TaskStatus.ZIPPING
+            )
                 it.copy(status = TaskStatus.PAUSED, message = "已暂停")
             else it
         }

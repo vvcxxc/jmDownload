@@ -3,7 +3,6 @@ package com.jmdl.util
 import android.content.Context
 import android.util.Log
 import java.io.File
-import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -13,7 +12,6 @@ import java.util.concurrent.Executors
 object AppLogger {
     private const val TAG = "JMDownload"
     private const val MAX_LINES = 400
-    private const val MAX_LOG_AGE_DAYS = 7L
     private const val TRIM_EVERY = 200
 
     private val entries = ConcurrentLinkedQueue<String>()
@@ -30,31 +28,15 @@ object AppLogger {
 
     fun init(context: Context) {
         logFile = File(context.filesDir, "app.log")
-        logFile?.let { file ->
-            if (file.exists()) {
-                runCatching {
-                    val lines = file.readLines()
-                    val filtered = filterOldLogs(lines)
-                    filtered.takeLast(MAX_LINES).forEach { entries.add(it) }
-                    if (filtered.size != lines.size) {
-                        file.writeText(filtered.joinToString("\n"))
-                        i("Cleaned ${lines.size - filtered.size} old log entries")
-                    }
-                }
-            }
+        // Each app process start is a fresh session: discard the previous run's
+        // log so the in-app viewer only ever shows the current session.
+        entries.clear()
+        val file = logFile
+        writer.execute {
+            writesSinceTrim = 0
+            runCatching { file?.writeText("") }
         }
-        i("AppLogger initialized")
-    }
-
-    private fun filterOldLogs(lines: List<String>): List<String> {
-        val cutoff = LocalDate.now().minusDays(MAX_LOG_AGE_DAYS)
-        return lines.filter { line ->
-            try {
-                !LocalDate.parse(line.substring(0, 10)).isBefore(cutoff)
-            } catch (_: Exception) {
-                true
-            }
-        }
+        i("AppLogger initialized for new session")
     }
 
     fun i(message: String) {
@@ -74,7 +56,8 @@ object AppLogger {
         write("[ERROR] $fullMsg")
     }
 
-    fun snapshot(): List<String> = entries.toList().reversed()
+    /** oldest-first, so copied logs read as a natural timeline. */
+    fun snapshot(): List<String> = entries.toList()
 
     fun clear() {
         entries.clear()

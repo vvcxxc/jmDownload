@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
@@ -23,6 +24,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,6 +47,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,6 +73,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import com.jmdl.data.Task
@@ -246,6 +254,7 @@ internal fun SettingsDialog(
     saveUri: String?,
     themeColor: Color,
     maxConcurrent: Int,
+    batteryOptimized: Boolean,
     onPick: () -> Unit,
     onReset: () -> Unit,
     onOpenBackground: () -> Unit,
@@ -254,6 +263,7 @@ internal fun SettingsDialog(
     onThemeColor: () -> Unit,
     onShowRules: () -> Unit,
     onMaxConcurrent: (Int) -> Unit,
+    onBatterySettings: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val scrollState = rememberScrollState()
@@ -373,6 +383,20 @@ internal fun SettingsDialog(
                     onClick = onShowLog,
                     colors = ButtonDefaults.buttonColors(containerColor = themeColor),
                 ) { Text("查看日志") }
+                Spacer(Modifier.height(8.dp))
+                Text("后台下载", style = MaterialTheme.typography.labelMedium)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    if (batteryOptimized) "当前受电池优化限制，息屏后下载可能中断。加入白名单可提升后台稳定性。"
+                    else "已加入电池优化白名单，后台下载更稳定。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                Button(
+                    onClick = onBatterySettings,
+                    colors = ButtonDefaults.buttonColors(containerColor = themeColor),
+                ) { Text(if (batteryOptimized) "加入电池优化白名单" else "查看电池优化设置") }
                 }
             }
         },
@@ -501,30 +525,71 @@ private fun Modifier.scrollHints(scrollState: ScrollState): Modifier {
 
 @Composable
 internal fun LogDialog(onDismiss: () -> Unit) {
-    var text by remember { mutableStateOf(AppLogger.snapshot().joinToString(separator = "\n")) }
+    var logs by remember { mutableStateOf(AppLogger.snapshot()) }
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    LaunchedEffect(Unit) {
-        text = AppLogger.snapshot().joinToString(separator = "\n")
+
+    // "Stick to bottom" unless the user has scrolled up to read history.
+    val atBottom by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            lastVisible >= info.totalItemsCount - 3
+        }
     }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(600)
+            val latest = AppLogger.snapshot()
+            if (latest != logs) {
+                val wasAtBottom = atBottom
+                logs = latest
+                if (wasAtBottom && latest.isNotEmpty()) {
+                    listState.animateScrollToItem(latest.lastIndex)
+                }
+            }
+        }
+    }
+
     CompactDialog(
         onDismissRequest = onDismiss,
         title = { Text("日志") },
         text = {
-            OutlinedTextField(
-                value = text,
-                onValueChange = { text = it },
-                modifier = Modifier.fillMaxWidth().height(320.dp),
-                readOnly = true,
-                singleLine = false,
-            )
+            Box(modifier = Modifier.fillMaxWidth().height(320.dp)) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    items(logs) { line ->
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                        )
+                    }
+                }
+                if (!atBottom) {
+                    TextButton(
+                        onClick = {
+                            if (logs.isNotEmpty()) {
+                                scope.launch { listState.animateScrollToItem(logs.lastIndex) }
+                            }
+                        },
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                    ) { Text("回到底部") }
+                }
+            }
         },
         confirmButton = {
             Row {
-                TextButton(onClick = { AppLogger.clear(); text = "" }) { Text("清空") }
+                TextButton(onClick = { AppLogger.clear(); logs = emptyList() }) { Text("清空") }
                 TextButton(onClick = {
                     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    val clip = ClipData.newPlainText("log", text)
+                    val clip = ClipData.newPlainText("log", logs.joinToString("\n"))
                     clipboard.setPrimaryClip(clip)
+                    Toast.makeText(context, "已复制到剪切板", Toast.LENGTH_SHORT).show()
                 }) { Text("复制") }
             }
         },

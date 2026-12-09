@@ -5,9 +5,13 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import com.jmdl.core.FilenameSanitizer
 import com.jmdl.data.SettingsStore
 import com.jmdl.data.TaskRepository
@@ -17,9 +21,11 @@ import com.jmdl.util.AppLogger
 import com.jmdl.util.CoverCache
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -31,6 +37,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
+import java.util.concurrent.atomic.AtomicLong
 
 class DownloadService : Service() {
 
@@ -42,6 +49,27 @@ class DownloadService : Service() {
 
     private val repo by lazy { TaskRepository.get(this) }
     private val settings by lazy { SettingsStore(this) }
+
+    // Every task's last progress tick, owned by the worker but read by the
+    // watchdog so a stalled download is detected even when no callback fires.
+    private val progressTicks = ConcurrentHashMap<String, AtomicLong>()
+    private var watchdogJob: Job? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile private var networkOnline = true
+
+    // Tasks that failed with a transient network error and are waiting for a
+    // delayed automatic retry: taskId -> (attempts so far, retry-at timestamp).
+    private val pendingAutoRetry = ConcurrentHashMap<String, Pair<Int, Long>>()
+    private var autoRetryJob: Job? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val pm = getSystemService(PowerManager::class.java)
+        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "JMDownloader:download")
+            ?.apply { setReferenceCounted(false) }
+        registerNetworkCallback()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -60,16 +88,22 @@ class DownloadService : Service() {
         Notifications.ensureChannel(this)
 
         if (drainRunning) {
-            AppLogger.w("Drain already running, restarting drain to pick up new tasks")
+            AppLogger.i("Download service start ignored: drain already running")
             return START_NOT_STICKY
         }
         drainRunning = true
         AppLogger.i("Drain loop starting")
 
+        acquireWakeLock()
+        startWatchdog()
+        startAutoRetryScanner()
         startForegroundCompat("准备下载…", "", 0, 0, indeterminate = true)
         scope.launch {
             drainMutex.withLock { drainLoop() }
             drainRunning = false
+            stopWatchdog()
+            stopAutoRetryScanner()
+            releaseWakeLock()
             AppLogger.i("Drain loop finished, drainRunning=false")
             if (repo.nextQueued() == null && activeTaskIds.isEmpty()) {
                 val hasFailed = repo.tasks.value.any { it.status == TaskStatus.FAILED }
@@ -116,6 +150,13 @@ class DownloadService : Service() {
         repo.failOtherActiveTasks(activeTaskIds.toSet())
 
         while (true) {
+            // Wait for connectivity instead of claiming tasks that would fail
+            // immediately. onAvailable() starts a fresh drain pass on recovery.
+            if (!networkOnline) {
+                AppLogger.w("DrainLoop waiting for network")
+                delay(1000)
+                continue
+            }
             val maxConcurrent = settings.maxConcurrent
             if (activeTaskIds.size >= maxConcurrent) {
                 delay(500)
@@ -178,11 +219,16 @@ class DownloadService : Service() {
 
             requireRunning(taskId)
             AppLogger.i("Task phase=DOWNLOAD taskId=$taskId jmId=$jmId title=$title chapter=${task.chapterId}")
+            // Start the no-progress clock only once the real download begins.
+            progressTicks[taskId] = AtomicLong(System.currentTimeMillis())
+            AppLogger.i("Download images begin taskId=$taskId jmId=$jmId")
             val outcome = runWithTimeout(taskId, DOWNLOAD_TIMEOUT_MS) {
                 var lastTick = 0L
                 var lastProgressAt = System.currentTimeMillis()
                 var lastReportedDone = 0
                 var lastReportedTotal = 0
+                var lastLogAt = System.currentTimeMillis()
+                var lastLoggedDone = 0
 
                 val onProgress: (Int, Int) -> Unit = { done, total ->
                     if (taskId !in activeTaskIds) {
@@ -210,15 +256,19 @@ class DownloadService : Service() {
 
                     if (safeDone > lastReportedDone || safeTotal != lastReportedTotal) {
                         lastProgressAt = now
+                        progressTicks[taskId]?.set(now)
                         lastReportedDone = safeDone
                         lastReportedTotal = safeTotal
-                        AppLogger.i("Download progress taskId=$taskId: $safeDone/$safeTotal")
+                        // Throttle progress lines: at most one every 5s or every
+                        // 10 images, so a long chapter doesn't flood the log.
+                        if (now - lastLogAt >= 5_000L || safeDone - lastLoggedDone >= 10) {
+                            lastLogAt = now
+                            lastLoggedDone = safeDone
+                            AppLogger.i("Download progress taskId=$taskId: $safeDone/$safeTotal")
+                        }
                     }
-
-                    if (now - lastProgressAt > STALLED_PROGRESS_MS) {
-                        AppLogger.e("Download stalled taskId=$taskId, lastProgress=${safeDone}/${safeTotal}, idle=${now - lastProgressAt}ms")
-                        throw TimeoutException("下载卡住，${STALLED_PROGRESS_MS / 1000}秒无进度")
-                    }
+                    // Stall detection now lives in the watchdog so it still fires
+                    // when the network freezes and no progress callback arrives.
                 }
 
                 if (isChapter) {
@@ -293,13 +343,19 @@ class DownloadService : Service() {
     }
 
     private fun handleTimeout(taskId: String, e: TimeoutException) {
-        AppLogger.e("Download timeout taskId=$taskId, setting FAILED", e)
+        AppLogger.e("Download timeout taskId=$taskId", e)
         try {
+            val willRetry = scheduleAutoRetry(taskId, e)
             repo.update(taskId) {
-                if (repo.isPaused(it.id)) {
+                if (repo.isPaused(it.id) || it.status != TaskStatus.RUNNING) {
                     it
                 } else {
-                    it.copy(status = TaskStatus.FAILED, message = e.message ?: "任务超时（长时间无响应）", finishedAt = System.currentTimeMillis())
+                    it.copy(
+                        status = TaskStatus.FAILED,
+                        message = (e.message ?: "任务超时（长时间无响应）") +
+                            if (willRetry) "（等待自动重试）" else "",
+                        finishedAt = System.currentTimeMillis(),
+                    )
                 }
             }
         } catch (ex: Exception) {
@@ -308,10 +364,26 @@ class DownloadService : Service() {
     }
 
     private fun handleCancellation(taskId: String) {
-        AppLogger.e("Download cancelled taskId=$taskId, setting FAILED")
+        val current = repo.byId(taskId)
+        // The watchdog/network handler may have already marked this task FAILED
+        // with a specific reason before cancelling the worker; don't overwrite it.
+        if (current?.status == TaskStatus.FAILED) {
+            AppLogger.i("Download cancelled taskId=$taskId, keeping existing FAILED state")
+            return
+        }
+        val paused = repo.isPaused(taskId)
+        if (paused) {
+            AppLogger.i("Download stopped by pause taskId=$taskId, keeping PAUSED")
+            return
+        }
+        if (current?.status != TaskStatus.RUNNING) {
+            AppLogger.i("Download cancelled taskId=$taskId, status already ${current?.status}, keeping it")
+            return
+        }
+        AppLogger.w("Download cancelled taskId=$taskId, marking FAILED")
         try {
             repo.update(taskId) {
-                if (repo.isPaused(it.id)) {
+                if (repo.isPaused(it.id) || it.status != TaskStatus.RUNNING) {
                     it
                 } else {
                     it.copy(status = TaskStatus.FAILED, message = "已取消", finishedAt = System.currentTimeMillis())
@@ -325,11 +397,17 @@ class DownloadService : Service() {
     private fun handleError(taskId: String, e: Exception) {
         AppLogger.e("Download error taskId=$taskId, setting FAILED", e)
         try {
+            val willRetry = scheduleAutoRetry(taskId, e)
             repo.update(taskId) {
-                if (repo.isPaused(it.id)) {
+                if (repo.isPaused(it.id) || it.status != TaskStatus.RUNNING) {
                     it
                 } else {
-                    it.copy(status = TaskStatus.FAILED, message = e.message ?: e.javaClass.simpleName, finishedAt = System.currentTimeMillis())
+                    it.copy(
+                        status = TaskStatus.FAILED,
+                        message = friendlyErrorMessage(e) +
+                            if (willRetry) "（等待自动重试）" else "",
+                        finishedAt = System.currentTimeMillis(),
+                    )
                 }
             }
         } catch (ex: Exception) {
@@ -349,6 +427,7 @@ class DownloadService : Service() {
         AppLogger.i("Worker cleanup begin taskId=$taskId activeBefore=${activeTaskIds.size} workerPresent=${activeWorkers.containsKey(taskId)}")
         activeTaskIds.remove(taskId)
         activeWorkers.remove(taskId)
+        progressTicks.remove(taskId)
         AppLogger.i("Worker cleanup end taskId=$taskId activeAfter=${activeTaskIds.size} queued=${repo.tasks.value.count { it.status == TaskStatus.QUEUED }}")
         updateAggregateNotif()
         runCatching { workDir.deleteRecursively() }
@@ -435,8 +514,202 @@ class DownloadService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        stopWatchdog()
+        stopAutoRetryScanner()
+        releaseWakeLock()
+        unregisterNetworkCallback()
         scope.cancel()
         AppLogger.i("Download service destroyed")
+    }
+
+    private fun acquireWakeLock() {
+        val lock = wakeLock ?: return
+        if (!lock.isHeld) {
+            runCatching { lock.acquire(WAKELOCK_TIMEOUT_MS) }
+                .onSuccess { AppLogger.i("WakeLock acquired") }
+                .onFailure { AppLogger.w("WakeLock acquire failed", it) }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        val lock = wakeLock ?: return
+        if (lock.isHeld) {
+            runCatching { lock.release() }
+                .onSuccess { AppLogger.i("WakeLock released") }
+                .onFailure { AppLogger.w("WakeLock release failed", it) }
+        }
+    }
+
+    private fun startWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = scope.launch {
+            while (isActive) {
+                delay(WATCHDOG_INTERVAL_MS)
+                val now = System.currentTimeMillis()
+                val stalled = activeTaskIds.filter { id ->
+                    val last = progressTicks[id]?.get() ?: return@filter false
+                    now - last > STALLED_PROGRESS_MS
+                }
+                stalled.forEach { id ->
+                    AppLogger.e("Watchdog: taskId=$id stalled for ${now - (progressTicks[id]?.get() ?: now)}ms")
+                    // Mark the failure first so the subsequent worker cancellation
+                    // doesn't overwrite the reason with a generic "已取消".
+                    handleTimeout(id, TimeoutException("下载卡住，${STALLED_PROGRESS_MS / 1000}秒无进度"))
+                    activeWorkers[id]?.cancel(true)
+                    progressTicks.remove(id)
+                }
+            }
+        }
+    }
+
+    private fun stopWatchdog() {
+        watchdogJob?.cancel()
+        watchdogJob = null
+    }
+
+    private fun startAutoRetryScanner() {
+        autoRetryJob?.cancel()
+        autoRetryJob = scope.launch {
+            while (isActive) {
+                delay(5_000)
+                if (!networkOnline) continue
+                val now = System.currentTimeMillis()
+                var requeued = false
+                pendingAutoRetry.forEach { (taskId, state) ->
+                    val (attempts, retryAt) = state
+                    if (now < retryAt) return@forEach
+                    pendingAutoRetry.remove(taskId)
+                    val task = repo.byId(taskId)
+                    if (task == null || task.status != TaskStatus.FAILED) return@forEach
+                    AppLogger.i("Auto-retry taskId=$taskId attempt=${attempts + 1}/$AUTO_RETRY_MAX")
+                    repo.update(taskId) {
+                        it.copy(
+                            status = TaskStatus.QUEUED,
+                            message = "自动重试 ${attempts + 1}/$AUTO_RETRY_MAX",
+                            createdAt = now,
+                            finishedAt = null,
+                        )
+                    }
+                    requeued = true
+                }
+                // Only kick the service when a task was actually requeued. Calling
+                // start() on every tick just floods the log with "drain running".
+                if (requeued) start(this@DownloadService)
+            }
+        }
+    }
+
+    private fun stopAutoRetryScanner() {
+        autoRetryJob?.cancel()
+        autoRetryJob = null
+    }
+
+    /** Schedule a delayed retry for transient failures; returns true if scheduled. */
+    private fun scheduleAutoRetry(taskId: String, e: Exception): Boolean {
+        if (e !is TimeoutException && !e.isTransientNetworkError()) return false
+        val attempts = (pendingAutoRetry[taskId]?.first ?: 0) + 1
+        if (attempts > AUTO_RETRY_MAX) {
+            AppLogger.w("Auto-retry exhausted taskId=$taskId after $AUTO_RETRY_MAX attempts")
+            pendingAutoRetry.remove(taskId)
+            return false
+        }
+        val retryAt = System.currentTimeMillis() + AUTO_RETRY_DELAY_MS
+        pendingAutoRetry[taskId] = attempts to retryAt
+        AppLogger.w("Scheduled auto-retry taskId=$taskId attempt=$attempts/$AUTO_RETRY_MAX in ${AUTO_RETRY_DELAY_MS / 1000}s: ${e.message?.take(120)}")
+        return true
+    }
+
+    private fun Exception.isTransientNetworkError(): Boolean {
+        val messages = StringBuilder()
+        var current: Throwable? = this
+        while (current != null) {
+            current.message?.let { messages.append(it).append(' ') }
+            current = current.cause?.takeIf { it !== current }
+        }
+        val text = messages.toString()
+        return listOf("421", "misdirected request", "429", "500", "502", "503", "504",
+            "timeout", "timed out", "ssl", "connection reset", "failed to connect",
+            "unexpected end of stream", "connection closed")
+            .any { text.contains(it, ignoreCase = true) }
+    }
+
+    /** Turn library-specific exceptions into short, user-facing messages. */
+    private fun friendlyErrorMessage(e: Exception): String {
+        var current: Throwable? = e
+        while (current != null) {
+            val name = current.javaClass.simpleName
+            val msg = current.message.orEmpty()
+            if (name.contains("PhotoNotFound", ignoreCase = true) ||
+                name.contains("ResourceNotFound", ignoreCase = true) ||
+                msg.contains("请求的资源不存在") ||
+                msg.contains("请求的章节") && msg.contains("不存在") ||
+                msg.contains("album_missing", ignoreCase = true)
+            ) {
+                return "章节不存在或已下架"
+            }
+            current = current.cause?.takeIf { it !== current }
+        }
+        return e.message ?: e.javaClass.simpleName
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        networkOnline = isNetworkOnline(cm)
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                val wasOffline = !networkOnline
+                networkOnline = true
+                AppLogger.i("Network available, wasOffline=$wasOffline")
+                if (wasOffline && repo.hasPending()) {
+                    // A fresh drain pass retries tasks that were requeued on disconnect.
+                    start(this@DownloadService)
+                }
+            }
+
+            override fun onLost(network: Network) {
+                networkOnline = isNetworkOnline(cm)
+                AppLogger.w("Network lost, online=$networkOnline")
+                if (!networkOnline) requeueActiveTasks()
+            }
+
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                val hasInternet = capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                val wasOffline = !networkOnline
+                networkOnline = hasInternet
+                if (wasOffline && hasInternet && repo.hasPending()) {
+                    AppLogger.i("Network capabilities restored, resuming downloads")
+                    start(this@DownloadService)
+                }
+            }
+        }
+        runCatching { cm.registerDefaultNetworkCallback(cb) }
+            .onSuccess { networkCallback = cb }
+            .onFailure { AppLogger.w("Network callback registration failed", it) }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        networkCallback?.let { runCatching { cm.unregisterNetworkCallback(it) } }
+        networkCallback = null
+    }
+
+    private fun isNetworkOnline(cm: ConnectivityManager): Boolean {
+        val network = cm.activeNetwork ?: return false
+        return cm.getNetworkCapabilities(network)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+    }
+
+    /** Network dropped mid-download: requeue running tasks instead of failing them. */
+    private fun requeueActiveTasks() {
+        activeTaskIds.toList().forEach { id ->
+            activeWorkers[id]?.cancel(true)
+            repo.update(id) {
+                if (it.status == TaskStatus.RUNNING) {
+                    it.copy(status = TaskStatus.QUEUED, message = null, createdAt = System.currentTimeMillis())
+                } else it
+            }
+        }
+        AppLogger.w("Requeued ${activeTaskIds.size} active tasks after network loss")
     }
 
     companion object {
@@ -449,6 +722,11 @@ class DownloadService : Service() {
         private const val DOWNLOAD_TIMEOUT_MS = 30 * 60 * 1000L
         private const val TITLE_TIMEOUT_MS = 2 * 60 * 1000L
         private const val STALLED_PROGRESS_MS = 60_000L
+        private const val WATCHDOG_INTERVAL_MS = 10_000L
+        // Safety cap so a forgotten release can never keep the CPU awake forever.
+        private const val WAKELOCK_TIMEOUT_MS = 60 * 60 * 1000L
+        private const val AUTO_RETRY_MAX = 2
+        private const val AUTO_RETRY_DELAY_MS = 30_000L
         @Volatile private var lastNotifUpdate = 0L
         private const val NOTIF_UPDATE_INTERVAL = 1000L
 

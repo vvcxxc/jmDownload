@@ -19,6 +19,9 @@ import com.jmdl.engine.JmEngine
 import com.jmdl.util.AppLogger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -182,60 +185,101 @@ class TaskViewModel(app: Application) : AndroidViewModel(app) {
         AppLogger.i("settings maxConcurrent changed -> $count")
     }
 
-    suspend fun addTask(input: String): String? = addMutex.withLock {
+    suspend fun addTask(input: String): String? {
         val ids = JmIdParser.parseAll(input)
-        if (ids.isEmpty()) return@withLock "识别不到车号。用法：JM 350234（也可直接粘贴带链接的文本）"
+        if (ids.isEmpty()) return "识别不到车号。用法：JM 350234（也可直接粘贴带链接的文本）"
 
-        val resolved = ids.map { id ->
-            id to runCatching {
-                withContext(Dispatchers.IO) { JmEngine.getAlbumInfo(id) }
-            }.getOrNull()
+        // Insert placeholders before any network call so the list reacts immediately.
+        // This is done outside addMutex: a second add must not wait behind a slow
+        // first one (e.g. a chapter-selection dialog left open).
+        // PREPARING is never picked up by DownloadService, so no worker can race ahead.
+        val placeholders = ids.associateWith { id ->
+            val placeholderId = UUID.randomUUID().toString()
+            repo.add(
+                Task(
+                    id = placeholderId,
+                    jmId = id,
+                    status = TaskStatus.PREPARING,
+                    createdAt = System.currentTimeMillis(),
+                )
+            )
+            placeholderId
         }
-        val multiAlbums = resolved.mapNotNull { (id, info) ->
-            if (info != null && info.chapters.size > 1 &&
-                repo.tasks.value.none { it.jmId == id && it.chapterId == null }
-            ) {
-                PendingChapterAlbum(id, info.title, info.authors, info.chapters)
+
+        return addMutex.withLock {
+            // Skip ids whose placeholder was already removed (e.g. cancelled).
+            val pendingIds = ids.filter { id ->
+                placeholders[id]?.let { repo.byId(it) != null } ?: false
+            }
+            if (pendingIds.isEmpty()) {
+                return@withLock "已取消添加"
+            }
+
+            // Fetch album metadata concurrently but with a small cap: a long input
+            // of IDs should not fire dozens of requests at once.
+            val metadataSemaphore = Semaphore(4)
+            val resolved: List<Pair<String, JmEngine.AlbumInfo?>> = coroutineScope {
+                pendingIds.map { id ->
+                    async(Dispatchers.IO) {
+                        metadataSemaphore.withPermit {
+                            id to runCatching { JmEngine.getAlbumInfo(id) }.getOrNull()
+                        }
+                    }
+                }.awaitAll()
+            }
+            val multiAlbums = resolved.mapNotNull { (id, info) ->
+                val placeholderId = placeholders[id]
+                val placeholderAlive = placeholderId != null && repo.byId(placeholderId) != null
+                if (placeholderAlive && info != null && info.chapters.size > 1 &&
+                    repo.tasks.value.none {
+                        it.jmId == id && it.chapterId == null &&
+                            it.id != placeholderId && it.status != TaskStatus.PREPARING
+                    }
+                ) {
+                    PendingChapterAlbum(id, info.title, info.authors, info.chapters)
+                } else {
+                    null
+                }
+            }
+            val selected: Map<String, Set<String>>? = if (multiAlbums.isNotEmpty()) {
+                val deferred = CompletableDeferred<Map<String, Set<String>>?>()
+                chapterSelectionDeferred = deferred
+                _pendingChapterSelection.value = multiAlbums
+                try {
+                    deferred.await()
+                } finally {
+                    _pendingChapterSelection.value = null
+                    chapterSelectionDeferred = null
+                }
             } else {
-                null
+                emptyMap()
             }
-        }
-        val selected: Map<String, Set<String>>? = if (multiAlbums.isNotEmpty()) {
-            val deferred = CompletableDeferred<Map<String, Set<String>>?>()
-            chapterSelectionDeferred = deferred
-            _pendingChapterSelection.value = multiAlbums
-            try {
-                deferred.await()
-            } finally {
-                _pendingChapterSelection.value = null
-                chapterSelectionDeferred = null
+            if (multiAlbums.isNotEmpty() && selected == null) {
+                placeholders.values.forEach { repo.remove(it) }
+                return@withLock "已取消添加"
             }
-        } else {
-            emptyMap()
-        }
-        if (multiAlbums.isNotEmpty() && selected == null) {
-            return@withLock "已取消添加"
-        }
 
-        var added = 0
-        val skipped = mutableListOf<String>()
-        resolved.forEach { (id, info) ->
-            val selectedForAlbum = if ((info?.chapters?.size ?: 0) > 1) {
-                selected?.get(id).orEmpty()
-            } else {
-                null
+            var added = 0
+            val skipped = mutableListOf<String>()
+            resolved.forEach { (id, info) ->
+                val err = addResolvedTask(
+                    id = id,
+                    info = info,
+                    selectedChapterIds = selected?.get(id),
+                    placeholderId = placeholders[id],
+                )
+                if (err != null) skipped.add(err) else added++
             }
-            val err = addResolvedTask(id, info, selectedForAlbum)
-            if (err != null) skipped.add(err) else added++
-        }
-        if (resolved.isNotEmpty()) {
-            DownloadService.start(getApplication())
-        }
+            // Only wake the download service when a task actually entered the queue.
+            if (added > 0) {
+                DownloadService.start(getApplication())
+            }
 
-        when {
-            added > 0 && skipped.isEmpty() -> null  // 全部成功，不提示
-            added > 0 -> "添加 $added 个，${skipped.joinToString("，")}"  // 部分成功
-            else -> skipped.joinToString("，")  // 全部失败
+            when {
+                added > 0 && skipped.isEmpty() -> null  // 全部成功，不提示
+                added > 0 -> "添加 $added 个，${skipped.joinToString("，")}"  // 部分成功
+                else -> skipped.joinToString("，")  // 全部失败
+            }
         }
     }
 
@@ -243,10 +287,24 @@ class TaskViewModel(app: Application) : AndroidViewModel(app) {
         id: String,
         info: JmEngine.AlbumInfo?,
         selectedChapterIds: Set<String>?,
+        placeholderId: String?,
     ): String? {
-        // A legacy single-chapter task must not be expanded unexpectedly.
-        val existingSingle = repo.tasks.value.firstOrNull { it.jmId == id && it.chapterId == null }
+        // The placeholder is the user's instant feedback. If it is gone, the user
+        // deleted/cancelled it while metadata was loading — report cancellation
+        // rather than a false success with an empty list.
+        if (placeholderId != null && repo.byId(placeholderId) == null) {
+            AppLogger.w("placeholder gone before upgrade jmId=$id taskId=$placeholderId")
+            return "JM$id 已取消添加"
+        }
+
+        // Exclude exactly our own placeholder (by id) and any stale PREPARING ones;
+        // comparing only on status would also hide a real queued duplicate.
+        val existingSingle = repo.tasks.value.firstOrNull {
+            it.jmId == id && it.chapterId == null &&
+                it.id != placeholderId && it.status != TaskStatus.PREPARING
+        }
         if (existingSingle != null) {
+            if (placeholderId != null) repo.remove(placeholderId)
             when (existingSingle.status) {
                 TaskStatus.DONE -> return "JM$id 已下载完成"
                 TaskStatus.RUNNING, TaskStatus.ZIPPING, TaskStatus.QUEUED, TaskStatus.PAUSED -> return "JM$id 已在列表中"
@@ -254,32 +312,60 @@ class TaskViewModel(app: Application) : AndroidViewModel(app) {
                     resetFailedTask(existingSingle)
                     return null
                 }
+                TaskStatus.PREPARING -> Unit // unreachable, filtered above
             }
         }
 
         val chapters = info?.chapters.orEmpty()
         if (chapters.size <= 1) {
-            val taskId = UUID.randomUUID().toString()
-            repo.add(
-                Task(
-                    id = taskId,
-                    jmId = id,
-                    title = info?.title,
-                    authors = info?.authors ?: emptyList(),
-                    albumTitle = info?.title,
-                    chapterCount = info?.chapters?.size?.takeIf { it > 0 },
-                    status = TaskStatus.QUEUED,
-                    createdAt = System.currentTimeMillis(),
+            if (placeholderId != null) {
+                // Upgrade the placeholder in place so the row never disappears
+                // or duplicates while the metadata request was in flight.
+                repo.update(placeholderId) {
+                    // Respect a pause issued while metadata was still loading.
+                    val upgradedStatus = if (it.status == TaskStatus.PREPARING) TaskStatus.QUEUED else it.status
+                    it.copy(
+                        title = info?.title,
+                        authors = info?.authors ?: emptyList(),
+                        albumTitle = info?.title,
+                        chapterCount = info?.chapters?.size?.takeIf { it > 0 },
+                        status = upgradedStatus,
+                    )
+                }
+                AppLogger.i("placeholder upgraded to task jmId=$id taskId=$placeholderId")
+            } else {
+                val taskId = UUID.randomUUID().toString()
+                repo.add(
+                    Task(
+                        id = taskId,
+                        jmId = id,
+                        title = info?.title,
+                        authors = info?.authors ?: emptyList(),
+                        albumTitle = info?.title,
+                        chapterCount = info?.chapters?.size?.takeIf { it > 0 },
+                        status = TaskStatus.QUEUED,
+                        createdAt = System.currentTimeMillis(),
+                    )
                 )
-            )
-            AppLogger.i("task created jmId=$id taskId=$taskId")
+                AppLogger.i("task created jmId=$id taskId=$taskId")
+            }
             return null
         }
 
         val selected = selectedChapterIds.orEmpty()
         val chosen = chapters.filter { it.id in selected }
-        if (chosen.isEmpty()) return "JM$id 未选择章节"
+        if (chosen.isEmpty()) {
+            if (placeholderId != null) repo.remove(placeholderId)
+            return "JM$id 未选择章节"
+        }
 
+        // Multi-chapter albums expand into several chapter tasks; the single
+        // placeholder no longer represents the final shape, so drop it first.
+        // Remember a pause issued while the chapter dialog was open so the new
+        // chapter tasks don't silently bypass it.
+        val placeholderPaused = placeholderId?.let { repo.byId(it)?.status == TaskStatus.PAUSED } ?: false
+        if (placeholderId != null) repo.remove(placeholderId)
+        val chapterStatus = if (placeholderPaused) TaskStatus.PAUSED else TaskStatus.QUEUED
         val baseTime = System.currentTimeMillis()
         val albumTitle = info?.title ?: "JM$id"
         val albumAuthors = info?.authors ?: emptyList()
@@ -290,7 +376,7 @@ class TaskViewModel(app: Application) : AndroidViewModel(app) {
             if (existing != null) {
                 when (existing.status) {
                     TaskStatus.DONE, TaskStatus.RUNNING, TaskStatus.ZIPPING,
-                    TaskStatus.QUEUED, TaskStatus.PAUSED -> Unit
+                    TaskStatus.QUEUED, TaskStatus.PAUSED, TaskStatus.PREPARING -> Unit
                     TaskStatus.FAILED -> {
                         resetFailedTask(existing)
                         requeued++
@@ -309,7 +395,7 @@ class TaskViewModel(app: Application) : AndroidViewModel(app) {
                     chapterTitle = chapter.title,
                     chapterIndex = chapter.sortOrder,
                     chapterCount = chapters.size,
-                    status = TaskStatus.QUEUED,
+                    status = chapterStatus,
                     createdAt = baseTime + index,
                 )
             )
@@ -381,6 +467,7 @@ class TaskViewModel(app: Application) : AndroidViewModel(app) {
     fun cancelActiveTasks(jmId: String): Int {
         val active = repo.tasks.value.filter {
             it.jmId == jmId && it.status in setOf(
+                TaskStatus.PREPARING,
                 TaskStatus.QUEUED,
                 TaskStatus.RUNNING,
                 TaskStatus.ZIPPING,

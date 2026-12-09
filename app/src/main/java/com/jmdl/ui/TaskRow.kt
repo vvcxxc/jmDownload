@@ -292,6 +292,7 @@ internal fun TaskRow(
 
 
 private fun statusText(t: Task, compact: Boolean = false): String = when (t.status) {
+    TaskStatus.PREPARING -> "正在获取作品信息…"
     TaskStatus.QUEUED -> "排队中"
     TaskStatus.RUNNING -> if (t.total > 0) "下载中 ${t.done}/${t.total}" else "下载中…"
     TaskStatus.ZIPPING -> "打包中…"
